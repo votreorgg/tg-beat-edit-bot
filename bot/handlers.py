@@ -1,254 +1,384 @@
 import asyncio
-from aiogram import F, Router
-from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
-
-from bot.audio_beat import analyze_beats_and_cuts, extract_audio_from_video, get_media_duration
-from bot.config import settings
-from bot.edit_renderer import render_beat_edit
-from bot.states import SessionManager
-
-router = Router()
-sessions = SessionManager(settings.work_dir)
+import math
+from pathlib import Path
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+from bot.audio_beat import run_cmd
 
 
-def build_controls_kb(mode: str, img_count: int, has_audio: bool) -> InlineKeyboardMarkup:
-    modes = [
-        ("insane_edit", "🤯 Insane"),
-        ("tiktok_punch", "🔥 Punch"),
-        ("hard_cuts", "⚡ Hard"),
-        ("smooth_flow", "🌊 Smooth"),
-    ]
-    row1 = [
-        InlineKeyboardButton(
-            text=("✅ " if key == mode else "") + label,
-            callback_data=f"mode:{key}",
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if Path(path).exists():
+            return ImageFont.truetype(path, size=size)
+    return ImageFont.load_default()
+
+
+def _ease_out(x: float) -> float:
+    x = max(0.0, min(1.0, x))
+    return 1.0 - (1.0 - x) ** 3
+
+
+def prepare_canvas(img_path: Path, width: int, height: int, mode: str) -> np.ndarray:
+    """Готовит кадр 9:16 в BGR с акцентом на контраст и чёрный фон как в референсах."""
+    with Image.open(img_path) as im:
+        im = im.convert("RGB")
+        im.thumbnail((1080, 1080), Image.Resampling.BILINEAR)
+
+        if mode in {"insane_edit", "hard_cuts"}:
+            im = ImageEnhance.Contrast(im).enhance(1.55)
+            im = ImageEnhance.Sharpness(im).enhance(1.3)
+
+        # Глубокий тёмный фон в стиле эдитов из референсов
+        bg_ratio = max(width / im.width, height / im.height)
+        bg = im.resize(
+            (max(1, int(im.width * bg_ratio)), max(1, int(im.height * bg_ratio))),
+            Image.Resampling.BILINEAR,
         )
-        for key, label in modes[:2]
-    ]
-    row2 = [
-        InlineKeyboardButton(
-            text=("✅ " if key == mode else "") + label,
-            callback_data=f"mode:{key}",
-        )
-        for key, label in modes[2:]
-    ]
-    row3 = [
-        InlineKeyboardButton(
-            text=f"🎬 Собрать ({img_count})" if has_audio else "⚠️ Сначала видео",
-            callback_data="render_edit",
-        ),
-        InlineKeyboardButton(text="🗑 Сброс", callback_data="reset_session"),
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=[row1, row2, row3])
+        l_bg = (bg.width - width) // 2
+        t_bg = (bg.height - height) // 2
+        bg = bg.crop((l_bg, t_bg, l_bg + width, t_bg + height))
+        bg_np = cv2.GaussianBlur(np.array(bg), (19, 19), 0)
+        bg_dark = 0.12 if mode == "insane_edit" else 0.45
+        canvas = np.clip(bg_np.astype(np.float32) * bg_dark, 0, 255).astype(np.uint8)
+
+        # Основной кадр с запасом под трансформации
+        overscan = 1.15
+        fg_ratio = min((width * overscan) / im.width, (height * overscan) / im.height)
+        nw = max(1, int(im.width * fg_ratio))
+        nh = max(1, int(im.height * fg_ratio))
+        fg = im.resize((nw, nh), Image.Resampling.BILINEAR)
+        fg_np = np.array(fg)
+
+        x0 = (width - nw) // 2
+        y0 = (height - nh) // 2
+        sx0 = max(0, -x0)
+        sy0 = max(0, -y0)
+        dx0 = max(0, x0)
+        dy0 = max(0, y0)
+        cw = min(nw - sx0, width - dx0)
+        ch = min(nh - sy0, height - dy0)
+        if cw > 0 and ch > 0:
+            canvas[dy0 : dy0 + ch, dx0 : dx0 + cw] = fg_np[sy0 : sy0 + ch, sx0 : sx0 + cw]
+
+        return cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
-    sessions.reset(message.from_user.id)
-    await message.answer(
-        "Привет! Скинь **видео со звуком**, потом **фото** (альбомом или по одной) и жми **«Собрать»**.\n\n"
-        "Команды:\n"
-        "• `/text фраза` — текст на видео (`/text off` — убрать)\n"
-        "• `/make` — запустить сборку\n"
-        "• `/reset` — сбросить всё"
-    )
+def _row_streak_effect(img_bgr: np.ndarray, strength: float, phase: float) -> np.ndarray:
+    """Быстрый горизонтальный смаз/волна по полосам (как на 00:09 в video_3)."""
+    h, w, _ = img_bgr.shape
+    out = img_bgr.copy()
+    band_h = 8
+    num_bands = h // band_h
+    for b in range(num_bands):
+        y0 = b * band_h
+        y1 = min(h, y0 + band_h)
+        shift = int(math.sin(b * 0.65 + phase) * 28.0 * strength)
+        if shift != 0:
+            out[y0:y1] = np.roll(out[y0:y1], shift, axis=1)
+    return out
 
 
-@router.message(Command("reset"))
-async def cmd_reset(message: Message) -> None:
-    sessions.reset(message.from_user.id)
-    await message.answer("Очищено. Скинь видео со звуком и новые фото.")
+def _perspective_card_effect(img_bgr: np.ndarray, ease: float, sign: float) -> np.ndarray:
+    """3D-наклон карточки на чёрном фоне (как на 00:04-00:05, 00:14, 00:18 в video_3)."""
+    h, w, _ = img_bgr.shape
+    tilt = (1.0 - ease) * sign
+    pad_x = w * 0.12
+    pad_y = h * 0.10
 
+    src = np.float32([
+        [pad_x, pad_y],
+        [w - pad_x, pad_y],
+        [w - pad_x, h - pad_y],
+        [pad_x, h - pad_y],
+    ])
 
-@router.message(Command("text"))
-async def cmd_text(message: Message) -> None:
-    session = sessions.get_or_create(message.from_user.id)
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2 or parts[1].strip().lower() in {"off", "clear", "нет"}:
-        session.caption_text = None
-        await message.answer("Текст отключён.")
-        return
-    session.caption_text = parts[1].strip()[:40]
-    await message.answer(f"Текст: <b>{session.caption_text}</b>", parse_mode="HTML")
+    y_shift = tilt * (h * 0.14)
+    x_in = abs(tilt) * (w * 0.08)
 
-
-@router.message(F.video | F.animation | F.document)
-async def handle_video_input(message: Message) -> None:
-    user_id = message.from_user.id
-    session = sessions.get_or_create(user_id)
-
-    file_id = None
-    ext = ".mp4"
-    if message.video:
-        file_id = message.video.file_id
-    elif message.animation:
-        file_id = message.animation.file_id
-    elif message.document and (message.document.mime_type or "").startswith("video/"):
-        file_id = message.document.file_id
-        if message.document.file_name and "." in message.document.file_name:
-            ext = "." + message.document.file_name.rsplit(".", 1)[-1].lower()
-
-    if not file_id:
-        return
-
-    status = await message.answer("🎧 Вытаскиваю звук и ищу биты...")
-    try:
-        video_path = session.session_dir / f"ref_video{ext}"
-        wav_path = session.session_dir / "ref_audio.wav"
-        aac_path = session.session_dir / "ref_audio.m4a"
-
-        tg_file = await message.bot.get_file(file_id)
-        await message.bot.download_file(tg_file.file_path, destination=video_path)
-
-        dur = await get_media_duration(video_path)
-        await extract_audio_from_video(video_path, wav_path, aac_path)
-
-        bpm, cuts, beats = await asyncio.to_thread(
-            analyze_beats_and_cuts,
-            wav_path,
-            settings.max_duration_sec,
-            session.effect_mode,
-        )
-
-        session.audio_wav = wav_path
-        session.audio_src = aac_path
-        session.duration_sec = min(dur, settings.max_duration_sec)
-        session.bpm = bpm
-        session.cut_times = cuts
-        session.beat_times = beats
-
-        await status.edit_text(
-            f"Звук готов! <b>{bpm} BPM</b>, <b>{session.duration_sec:.1f} сек</b>, "
-            f"склеек: <b>{len(cuts) - 1}</b>.\nТеперь кидай фото (сейчас: <b>{len(session.images)}</b>).",
-            parse_mode="HTML",
-            reply_markup=build_controls_kb(session.effect_mode, len(session.images), True),
-        )
-    except Exception as e:
-        await status.edit_text(f"Ошибка видео: <code>{e}</code>", parse_mode="HTML")
-
-
-async def _flush_album(message: Message, user_id: int, gid: str) -> None:
-    await asyncio.sleep(0.7)
-    session = sessions.get_or_create(user_id)
-    session.album_tasks.pop(gid, None)
-    await message.answer(
-        f"Фото загружено: <b>{len(session.images)}</b> шт.",
-        parse_mode="HTML",
-        reply_markup=build_controls_kb(session.effect_mode, len(session.images), session.audio_src is not None),
-    )
-
-
-@router.message(F.photo)
-async def handle_photo_input(message: Message) -> None:
-    user_id = message.from_user.id
-    session = sessions.get_or_create(user_id)
-
-    if len(session.images) >= settings.max_images_per_edit:
-        await message.answer(f"Лимит {settings.max_images_per_edit} фото.")
-        return
-
-    photo = message.photo[-1]
-    img_path = session.session_dir / f"img_{len(session.images) + 1:03d}.jpg"
-    tg_file = await message.bot.get_file(photo.file_id)
-    await message.bot.download_file(tg_file.file_path, destination=img_path)
-    session.images.append(img_path)
-
-    if message.media_group_id:
-        gid = str(message.media_group_id)
-        if gid in session.album_tasks and not session.album_tasks[gid].done():
-            session.album_tasks[gid].cancel()
-        session.album_tasks[gid] = asyncio.create_task(_flush_album(message, user_id, gid))
+    if sign >= 0:
+        dst = np.float32([
+            [pad_x + x_in, pad_y + max(0.0, y_shift)],
+            [w - pad_x, pad_y + max(0.0, -y_shift)],
+            [w - pad_x, h - pad_y - max(0.0, -y_shift)],
+            [pad_x + x_in, h - pad_y - max(0.0, y_shift)],
+        ])
     else:
-        await message.answer(
-            f"Фото добавлено ({len(session.images)} шт.).",
-            reply_markup=build_controls_kb(session.effect_mode, len(session.images), session.audio_src is not None),
-        )
+        dst = np.float32([
+            [pad_x, pad_y + max(0.0, -y_shift)],
+            [w - pad_x - x_in, pad_y + max(0.0, y_shift)],
+            [w - pad_x - x_in, h - pad_y - max(0.0, y_shift)],
+            [pad_x, h - pad_y - max(0.0, -y_shift)],
+        ])
 
-
-@router.callback_query(F.data.startswith("mode:"))
-async def cb_mode(callback: CallbackQuery) -> None:
-    session = sessions.get_or_create(callback.from_user.id)
-    session.effect_mode = callback.data.split(":", 1)[1]
-
-    if session.audio_wav and session.audio_wav.exists():
-        _, cuts, beats = await asyncio.to_thread(
-            analyze_beats_and_cuts,
-            session.audio_wav,
-            settings.max_duration_sec,
-            session.effect_mode,
-        )
-        session.cut_times = cuts
-        session.beat_times = beats
-
-    await callback.message.edit_reply_markup(
-        reply_markup=build_controls_kb(session.effect_mode, len(session.images), session.audio_src is not None)
+    M = cv2.getPerspectiveTransform(src, dst)
+    return cv2.warpPerspective(
+        img_bgr,
+        M,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0),
     )
-    await callback.answer(f"Режим: {session.effect_mode}")
 
 
-@router.callback_query(F.data == "reset_session")
-async def cb_reset(callback: CallbackQuery) -> None:
-    sessions.reset(callback.from_user.id)
-    await callback.message.edit_text("Сессия сброшена. Скинь видео и новые фото.")
-    await callback.answer()
+def _circle_medallion_effect(
+    cur_bgr: np.ndarray,
+    prev_bgr: np.ndarray | None,
+    ease: float,
+    seg_idx: int,
+) -> np.ndarray:
+    """Круглый акцентный медальон по центру поверх затемнённого предыдущего кадра (как 00:12/00:17 в video_3)."""
+    h, w, _ = cur_bgr.shape
+    bg = (
+        np.clip(prev_bgr.astype(np.float32) * 0.45, 0, 255).astype(np.uint8)
+        if prev_bgr is not None
+        else np.zeros_like(cur_bgr)
+    )
+
+    zoom = 1.08 + 0.14 * ease
+    mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 3.0 * (1.0 - ease) * (1 if seg_idx % 2 == 0 else -1), zoom)
+    zoomed = cv2.warpAffine(cur_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+
+    radius = int(min(w, h) * (0.24 + 0.14 * ease))
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(mask, (w // 2, h // 2), radius, 255, -1)
+    return np.where(mask[:, :, None] == 255, zoomed, bg)
 
 
-async def _run_render(message: Message, user_id: int) -> None:
-    session = sessions.get_or_create(user_id)
-    if not session.audio_src or not session.audio_src.exists():
-        await message.answer("Сначала скинь видео со звуком.")
-        return
-    if not session.images:
-        await message.answer("Сначала скинь хотя бы одно фото.")
-        return
+def _split_top_bottom_effect(cur_bgr: np.ndarray, prev_bgr: np.ndarray | None, ease: float) -> np.ndarray:
+    """Горизонтальный сплит на два кадра (как на 00:10 в video_2 и 00:13 в video_3)."""
+    h, w, _ = cur_bgr.shape
+    mid = h // 2
+    top_part = cur_bgr[:mid]
+    bot_part = prev_bgr[mid:] if prev_bgr is not None else np.zeros_like(cur_bgr[mid:])
 
-    status = await message.answer("🛠 <b>0%</b> — Запускаю сборку эдита...", parse_mode="HTML")
-    out_mp4 = session.session_dir / "final_edit.mp4"
+    shift_t = int((1.0 - ease) * 24)
+    if shift_t != 0:
+        top_part = np.roll(top_part, shift_t, axis=1)
 
-    async def on_progress(pct: int, stage: str) -> None:
-        try:
-            await status.edit_text(f"🛠 <b>{pct}%</b> — {stage}", parse_mode="HTML")
-        except Exception:
-            pass
+    return np.vstack([top_part, bot_part])
+
+
+def make_frame(
+    base_bgr: np.ndarray,
+    prev_bgr: np.ndarray | None,
+    local_t: float,
+    seg_dur: float,
+    seg_idx: int,
+    mode: str,
+    is_beat: bool,
+    caption: str | None,
+) -> np.ndarray:
+    h, w, _ = base_bgr.shape
+    prog = min(1.0, max(0.0, local_t / max(seg_dur, 1e-4)))
+    ease = _ease_out(prog)
+    pat = seg_idx % 6
+
+    if pat == 0:
+        # 3D-карточка вправо/влево
+        sign = 1.0 if (seg_idx // 6) % 2 == 0 else -1.0
+        frame = _perspective_card_effect(base_bgr, ease, sign)
+    elif pat == 1:
+        # Круглый медальон на фоне предыдущего кадра
+        frame = _circle_medallion_effect(base_bgr, prev_bgr, ease, seg_idx)
+    elif pat == 2:
+        # Горизонтальный смаз/полосы на старте + зум-панч
+        punch = math.exp(-local_t * 14.0) * 0.16 if mode != "smooth_flow" else 0.0
+        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, 1.05 + punch + 0.06 * ease)
+        frame = cv2.warpAffine(base_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+        if local_t < 0.22 and mode != "smooth_flow":
+            streak_str = max(0.0, 1.0 - local_t / 0.22)
+            frame = _row_streak_effect(frame, streak_str, local_t * 35.0)
+    elif pat == 3:
+        # Сплит верх/низ
+        frame = _split_top_bottom_effect(base_bgr, prev_bgr, ease)
+    elif pat == 4:
+        # Обратный 3D-наклон + отъезд
+        sign = -1.0 if (seg_idx // 6) % 2 == 0 else 1.0
+        frame = _perspective_card_effect(base_bgr, ease, sign)
+    else:
+        # Резкий зум-панч + боковой сдвиг
+        punch = math.exp(-local_t * 15.0) * 0.18 if mode != "smooth_flow" else 0.0
+        scale = 1.04 + punch + 0.08 * ease
+        tx = (1.0 - ease) * (28.0 if seg_idx % 2 == 0 else -28.0)
+        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 2.0 * (1.0 - ease), scale)
+        mat[0, 2] += tx
+        frame = cv2.warpAffine(base_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+
+    # Микро-шейк и вспышка в первые 75 мс удара
+    if local_t < 0.075 and mode != "smooth_flow":
+        decay = 1.0 - (local_t / 0.075)
+        amp = (10.0 if mode == "insane_edit" else 5.0) * decay
+        sx = math.sin(local_t * 165.0) * amp
+        sy = math.cos(local_t * 185.0) * amp
+        s_mat = np.float32([[1, 0, sx], [0, 1, sy]])
+        frame = cv2.warpAffine(frame, s_mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+
+        if is_beat or mode in {"insane_edit", "hard_cuts"}:
+            alpha = (0.32 if mode == "insane_edit" else 0.16) * decay
+            frame = cv2.convertScaleAbs(frame, alpha=1.0, beta=int(255 * alpha))
+
+    if caption:
+        pil = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil)
+        font = _load_font(34)
+        bbox = draw.textbbox((0, 0), caption, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        x, y = (w - tw) // 2, int(h * 0.78) - th // 2
+        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+            draw.text((x + dx, y + dy), caption, font=font, fill=(0, 0, 0))
+        draw.text((x, y), caption, font=font, fill=(255, 255, 255))
+        frame = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+
+    return frame
+
+
+def _encode_video_sync(
+    bases: list[np.ndarray],
+    cuts: list[float],
+    beat_times: list[float],
+    out_silent: Path,
+    width: int,
+    height: int,
+    fps: int,
+    mode: str,
+    caption: str | None,
+) -> int:
+    total_dur = cuts[-1]
+    total_frames = max(1, int(round(total_dur * fps)))
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(out_silent), fourcc, float(fps), (width, height))
+    if not writer.isOpened():
+        raise RuntimeError("Не удалось открыть VideoWriter для записи кадров.")
+
+    seg_idx = 0
+    num_segs = len(cuts) - 1
+    beat_set = set(round(b, 1) for b in beat_times)
+    prev_frame: np.ndarray | None = None
+    step_log = max(1, total_frames // 4)
 
     try:
-        await render_beat_edit(
-            image_paths=session.images,
-            audio_path=session.audio_src,
-            cuts=session.cut_times,
-            beat_times=session.beat_times,
-            out_video_path=out_mp4,
-            width=settings.target_width,
-            height=settings.target_height,
-            fps=settings.fps,
-            mode=session.effect_mode,
-            caption_text=session.caption_text,
-            progress_cb=on_progress,
+        for i in range(total_frames):
+            t = i / fps
+            while seg_idx < num_segs - 1 and t >= cuts[seg_idx + 1]:
+                seg_idx += 1
+
+            seg_start = cuts[seg_idx]
+            seg_end = cuts[seg_idx + 1]
+            seg_dur = max(0.05, seg_end - seg_start)
+            local_t = max(0.0, t - seg_start)
+
+            frame_bgr = make_frame(
+                base_bgr=bases[seg_idx % len(bases)],
+                prev_bgr=prev_frame,
+                local_t=local_t,
+                seg_dur=seg_dur,
+                seg_idx=seg_idx,
+                mode=mode,
+                is_beat=round(seg_start, 1) in beat_set,
+                caption=caption,
+            )
+            writer.write(frame_bgr)
+
+            if i + 1 < total_frames and ((i + 1) / fps) >= cuts[min(seg_idx + 1, num_segs)]:
+                prev_frame = frame_bgr
+
+            if (i + 1) % step_log == 0 or (i + 1) == total_frames:
+                print(f"[renderer] frame {i + 1}/{total_frames}", flush=True)
+    finally:
+        writer.release()
+
+    return total_frames
+
+
+async def render_beat_edit(
+    image_paths: list[Path],
+    audio_path: Path,
+    cuts: list[float],
+    beat_times: list[float],
+    out_video_path: Path,
+    width: int = 540,
+    height: int = 960,
+    fps: int = 24,
+    mode: str = "insane_edit",
+    caption_text: str | None = None,
+    progress_cb=None,
+) -> None:
+    if not image_paths:
+        raise ValueError("Нет изображений для рендера.")
+
+    if progress_cb:
+        await progress_cb(15, "Готовлю картинки...")
+
+    bases = await asyncio.to_thread(
+        lambda: [prepare_canvas(p, width, height, mode) for p in image_paths]
+    )
+
+    temp_silent = out_video_path.with_name("silent_tmp.mp4")
+
+    if progress_cb:
+        await progress_cb(40, "Рендерю переходы (3D, круг, полосы, сплит)...")
+
+    ticker_stop = asyncio.Event()
+
+    async def _progress_ticker() -> None:
+        pct = 45
+        while not ticker_stop.is_set() and pct < 85:
+            await asyncio.sleep(3.0)
+            if ticker_stop.is_set():
+                break
+            if progress_cb:
+                await progress_cb(pct, "Рендерю кадры и переходы...")
+            pct += 10
+
+    ticker_task = asyncio.create_task(_progress_ticker())
+    try:
+        await asyncio.to_thread(
+            _encode_video_sync,
+            bases,
+            cuts,
+            beat_times,
+            temp_silent,
+            width,
+            height,
+            fps,
+            mode,
+            caption_text,
         )
+    finally:
+        ticker_stop.set()
+        await ticker_task
 
-        await message.answer_video(
-            video=FSInputFile(out_mp4),
-            caption=f"Готово! Режим: <code>{session.effect_mode}</code> | BPM: <b>{session.bpm}</b>",
-            parse_mode="HTML",
-        )
-        try:
-            await status.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        try:
-            await status.edit_text(f"❌ Ошибка: <code>{e}</code>", parse_mode="HTML")
-        except Exception:
-            await message.answer(f"❌ Ошибка: <code>{e}</code>", parse_mode="HTML")
+    try:
+        if progress_cb:
+            await progress_cb(90, "Сжимаю в H.264 и накладываю звук...")
 
+        code, _, err = await run_cmd([
+            "ffmpeg", "-y",
+            "-i", str(temp_silent),
+            "-i", str(audio_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "24",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(out_video_path),
+        ])
+        if code != 0:
+            raise RuntimeError(f"ffmpeg ошибка: {err[-300:]}")
 
-@router.callback_query(F.data == "render_edit")
-async def cb_render(callback: CallbackQuery) -> None:
-    await callback.answer()
-    await _run_render(callback.message, callback.from_user.id)
-
-
-@router.message(Command("make"))
-async def cmd_make(message: Message) -> None:
-    await _run_render(message, message.from_user.id)
+        if progress_cb:
+            await progress_cb(100, "Готово, отправляю!")
+    finally:
+        if temp_silent.exists():
+            temp_silent.unlink(missing_ok=True)
