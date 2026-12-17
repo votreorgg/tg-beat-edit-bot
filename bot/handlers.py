@@ -222,8 +222,14 @@ async def _run_render(message: Message, user_id: int) -> None:
         await message.answer("Сначала скинь хотя бы одно фото.")
         return
 
-    status = await message.answer("🛠 Рендерю эдит под ритм, это займёт несколько секунд...")
+    status = await message.answer("🛠 Ставлю сборку эдита в очередь (0%)...")
     out_mp4 = session.session_dir / "final_edit.mp4"
+
+    async def on_progress(pct: int, stage: str) -> None:
+        try:
+            await status.edit_text(f"🛠 <b>{pct}%</b> — {stage}", parse_mode="HTML")
+        except Exception:
+            pass
 
     try:
         await render_beat_edit(
@@ -237,6 +243,7 @@ async def _run_render(message: Message, user_id: int) -> None:
             fps=settings.fps,
             mode=session.effect_mode,
             caption_text=session.caption_text,
+            progress_cb=on_progress,
         )
 
         await status.delete()
@@ -249,7 +256,10 @@ async def _run_render(message: Message, user_id: int) -> None:
             parse_mode="HTML",
         )
     except Exception as e:
-        await status.edit_text(f"Ошибка при сборке видео: <code>{e}</code>", parse_mode="HTML")
+        try:
+            await status.edit_text(f"❌ Ошибка при сборке видео: <code>{e}</code>", parse_mode="HTML")
+        except Exception:
+            await message.answer(f"❌ Ошибка при сборке видео: <code>{e}</code>", parse_mode="HTML")
 
 
 @router.callback_query(F.data == "render_edit")
