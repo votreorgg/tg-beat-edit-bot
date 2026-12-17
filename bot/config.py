@@ -3,12 +3,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Настройки бота и параметров рендера."""
-
     bot_token: str
     work_dir: Path = Path("temp_work")
-    target_width: int = 720
-    target_height: int = 1280
+    target_width: int = 540
+    target_height: int = 960
     fps: int = 24
     max_duration_sec: float = 18.0
     max_images_per_edit: int = 20
