@@ -1,6 +1,5 @@
 import asyncio
 import math
-import subprocess
 from pathlib import Path
 import cv2
 import numpy as np
@@ -24,16 +23,16 @@ def _ease_out(x: float) -> float:
 
 
 def prepare_canvas(img_path: Path, width: int, height: int, mode: str) -> np.ndarray:
-    """Готовит кадр 9:16 в формате BGR (для быстрой работы OpenCV)."""
+    """Готовит кадр 9:16 в BGR с акцентом на контраст и чёрный фон как в референсах."""
     with Image.open(img_path) as im:
         im = im.convert("RGB")
         im.thumbnail((1080, 1080), Image.Resampling.BILINEAR)
 
-        if mode == "insane_edit":
-            im = ImageEnhance.Contrast(im).enhance(1.35)
-            im = ImageEnhance.Sharpness(im).enhance(1.25)
+        if mode in {"insane_edit", "hard_cuts"}:
+            im = ImageEnhance.Contrast(im).enhance(1.55)
+            im = ImageEnhance.Sharpness(im).enhance(1.3)
 
-        # Размытый фон
+        # Глубокий тёмный фон в стиле эдитов из референсов
         bg_ratio = max(width / im.width, height / im.height)
         bg = im.resize(
             (max(1, int(im.width * bg_ratio)), max(1, int(im.height * bg_ratio))),
@@ -42,12 +41,12 @@ def prepare_canvas(img_path: Path, width: int, height: int, mode: str) -> np.nda
         l_bg = (bg.width - width) // 2
         t_bg = (bg.height - height) // 2
         bg = bg.crop((l_bg, t_bg, l_bg + width, t_bg + height))
-        bg_np = cv2.GaussianBlur(np.array(bg), (21, 21), 0)
-        bg_dark = 0.25 if mode == "insane_edit" else 0.55
+        bg_np = cv2.GaussianBlur(np.array(bg), (19, 19), 0)
+        bg_dark = 0.12 if mode == "insane_edit" else 0.45
         canvas = np.clip(bg_np.astype(np.float32) * bg_dark, 0, 255).astype(np.uint8)
 
-        # Основная картинка с запасом под зум и повороты
-        overscan = 1.18
+        # Основной кадр с запасом под трансформации
+        overscan = 1.15
         fg_ratio = min((width * overscan) / im.width, (height * overscan) / im.height)
         nw = max(1, int(im.width * fg_ratio))
         nh = max(1, int(im.height * fg_ratio))
@@ -68,6 +67,102 @@ def prepare_canvas(img_path: Path, width: int, height: int, mode: str) -> np.nda
         return cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
 
 
+def _row_streak_effect(img_bgr: np.ndarray, strength: float, phase: float) -> np.ndarray:
+    """Быстрый горизонтальный смаз/волна по полосам (как на 00:09 в video_3)."""
+    h, w, _ = img_bgr.shape
+    out = img_bgr.copy()
+    band_h = 8
+    num_bands = h // band_h
+    for b in range(num_bands):
+        y0 = b * band_h
+        y1 = min(h, y0 + band_h)
+        shift = int(math.sin(b * 0.65 + phase) * 28.0 * strength)
+        if shift != 0:
+            out[y0:y1] = np.roll(out[y0:y1], shift, axis=1)
+    return out
+
+
+def _perspective_card_effect(img_bgr: np.ndarray, ease: float, sign: float) -> np.ndarray:
+    """3D-наклон карточки на чёрном фоне (как на 00:04-00:05, 00:14, 00:18 в video_3)."""
+    h, w, _ = img_bgr.shape
+    tilt = (1.0 - ease) * sign
+    pad_x = w * 0.12
+    pad_y = h * 0.10
+
+    src = np.float32([
+        [pad_x, pad_y],
+        [w - pad_x, pad_y],
+        [w - pad_x, h - pad_y],
+        [pad_x, h - pad_y],
+    ])
+
+    y_shift = tilt * (h * 0.14)
+    x_in = abs(tilt) * (w * 0.08)
+
+    if sign >= 0:
+        dst = np.float32([
+            [pad_x + x_in, pad_y + max(0.0, y_shift)],
+            [w - pad_x, pad_y + max(0.0, -y_shift)],
+            [w - pad_x, h - pad_y - max(0.0, -y_shift)],
+            [pad_x + x_in, h - pad_y - max(0.0, y_shift)],
+        ])
+    else:
+        dst = np.float32([
+            [pad_x, pad_y + max(0.0, -y_shift)],
+            [w - pad_x - x_in, pad_y + max(0.0, y_shift)],
+            [w - pad_x - x_in, h - pad_y - max(0.0, y_shift)],
+            [pad_x, h - pad_y - max(0.0, -y_shift)],
+        ])
+
+    M = cv2.getPerspectiveTransform(src, dst)
+    return cv2.warpPerspective(
+        img_bgr,
+        M,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0),
+    )
+
+
+def _circle_medallion_effect(
+    cur_bgr: np.ndarray,
+    prev_bgr: np.ndarray | None,
+    ease: float,
+    seg_idx: int,
+) -> np.ndarray:
+    """Круглый акцентный медальон по центру поверх затемнённого предыдущего кадра (как 00:12/00:17 в video_3)."""
+    h, w, _ = cur_bgr.shape
+    bg = (
+        np.clip(prev_bgr.astype(np.float32) * 0.45, 0, 255).astype(np.uint8)
+        if prev_bgr is not None
+        else np.zeros_like(cur_bgr)
+    )
+
+    zoom = 1.08 + 0.14 * ease
+    mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 3.0 * (1.0 - ease) * (1 if seg_idx % 2 == 0 else -1), zoom)
+    zoomed = cv2.warpAffine(cur_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+
+    radius = int(min(w, h) * (0.24 + 0.14 * ease))
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(mask, (w // 2, h // 2), radius, 255, -1)
+    return np.where(mask[:, :, None] == 255, zoomed, bg)
+
+
+def _split_top_bottom_effect(cur_bgr: np.ndarray, prev_bgr: np.ndarray | None, ease: float) -> np.ndarray:
+    """Горизонтальный сплит на два кадра (как на 00:10 в video_2 и 00:13 в video_3)."""
+    h, w, _ = cur_bgr.shape
+    mid = h // 2
+    top_part = cur_bgr[:mid]
+    bot_part = prev_bgr[mid:] if prev_bgr is not None else np.zeros_like(cur_bgr[mid:])
+
+    shift_t = int((1.0 - ease) * 24)
+    if shift_t != 0:
+        top_part = np.roll(top_part, shift_t, axis=1)
+
+    return np.vstack([top_part, bot_part])
+
+
 def make_frame(
     base_bgr: np.ndarray,
     prev_bgr: np.ndarray | None,
@@ -81,60 +176,50 @@ def make_frame(
     h, w, _ = base_bgr.shape
     prog = min(1.0, max(0.0, local_t / max(seg_dur, 1e-4)))
     ease = _ease_out(prog)
-    pat = seg_idx % 5
+    pat = seg_idx % 6
 
     if pat == 0:
-        # Резкий зум-панч с лёгким наклоном
-        punch = math.exp(-local_t * 14.0) * 0.16 if mode != "smooth_flow" else 0.0
-        scale = 1.04 + punch + 0.08 * ease
-        angle = 2.5 * (1.0 - ease) * (1 if seg_idx % 2 == 0 else -1)
-        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), angle, scale)
-        frame = cv2.warpAffine(base_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-    elif pat == 1 and prev_bgr is not None and mode != "smooth_flow":
-        # Раскрывающийся круглый переход
-        r_ratio = 0.15 + 1.2 * _ease_out(min(1.0, local_t / max(0.12, seg_dur * 0.6)))
-        max_r = int(math.hypot(w * 0.5, h * 0.5) * r_ratio)
-        mask = np.zeros((h, w), dtype=np.uint8)
-        cv2.circle(mask, (w // 2, h // 2), max_r, 255, -1)
-        frame = np.where(mask[:, :, None] == 255, base_bgr, prev_bgr)
+        # 3D-карточка вправо/влево
+        sign = 1.0 if (seg_idx // 6) % 2 == 0 else -1.0
+        frame = _perspective_card_effect(base_bgr, ease, sign)
+    elif pat == 1:
+        # Круглый медальон на фоне предыдущего кадра
+        frame = _circle_medallion_effect(base_bgr, prev_bgr, ease, seg_idx)
     elif pat == 2:
-        # 3D-перспективный наклон (карточка)
-        yaw = (22.0 if seg_idx % 2 == 0 else -22.0) * (1.0 - ease)
-        off = math.tan(math.radians(yaw)) * (w * 0.18)
-        src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
-        dst = np.float32([
-            [max(0.0, off), max(0.0, abs(off) * 0.2)],
-            [w - max(0.0, -off), max(0.0, abs(off) * 0.2)],
-            [w - max(0.0, -off), h - max(0.0, abs(off) * 0.2)],
-            [max(0.0, off), h - max(0.0, abs(off) * 0.2)],
-        ])
-        M = cv2.getPerspectiveTransform(src, dst)
-        frame = cv2.warpPerspective(base_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        # Горизонтальный смаз/полосы на старте + зум-панч
+        punch = math.exp(-local_t * 14.0) * 0.16 if mode != "smooth_flow" else 0.0
+        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, 1.05 + punch + 0.06 * ease)
+        frame = cv2.warpAffine(base_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+        if local_t < 0.22 and mode != "smooth_flow":
+            streak_str = max(0.0, 1.0 - local_t / 0.22)
+            frame = _row_streak_effect(frame, streak_str, local_t * 35.0)
     elif pat == 3:
-        # Отъезд с боковым сдвигом (slide)
-        scale = 1.15 - 0.10 * ease
-        tx = (1.0 - ease) * (35.0 if seg_idx % 2 == 0 else -35.0)
-        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, scale)
+        # Сплит верх/низ
+        frame = _split_top_bottom_effect(base_bgr, prev_bgr, ease)
+    elif pat == 4:
+        # Обратный 3D-наклон + отъезд
+        sign = -1.0 if (seg_idx // 6) % 2 == 0 else 1.0
+        frame = _perspective_card_effect(base_bgr, ease, sign)
+    else:
+        # Резкий зум-панч + боковой сдвиг
+        punch = math.exp(-local_t * 15.0) * 0.18 if mode != "smooth_flow" else 0.0
+        scale = 1.04 + punch + 0.08 * ease
+        tx = (1.0 - ease) * (28.0 if seg_idx % 2 == 0 else -28.0)
+        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 2.0 * (1.0 - ease), scale)
         mat[0, 2] += tx
         frame = cv2.warpAffine(base_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-    else:
-        # Пульсация
-        pulse = abs(math.sin(prog * math.pi)) * (0.10 if mode != "smooth_flow" else 0.04)
-        scale = 1.04 + pulse
-        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, scale)
-        frame = cv2.warpAffine(base_bgr, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
 
-    # Быстрый шейк и вспышка в первые 80 мс удара
-    if local_t < 0.08 and mode != "smooth_flow":
-        decay = 1.0 - (local_t / 0.08)
-        amp = (9.0 if mode == "insane_edit" else 5.0) * decay
-        sx = math.sin(local_t * 160.0) * amp
-        sy = math.cos(local_t * 180.0) * amp
+    # Микро-шейк и вспышка в первые 75 мс удара
+    if local_t < 0.075 and mode != "smooth_flow":
+        decay = 1.0 - (local_t / 0.075)
+        amp = (10.0 if mode == "insane_edit" else 5.0) * decay
+        sx = math.sin(local_t * 165.0) * amp
+        sy = math.cos(local_t * 185.0) * amp
         s_mat = np.float32([[1, 0, sx], [0, 1, sy]])
         frame = cv2.warpAffine(frame, s_mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
 
         if is_beat or mode in {"insane_edit", "hard_cuts"}:
-            alpha = (0.30 if mode == "insane_edit" else 0.18) * decay
+            alpha = (0.32 if mode == "insane_edit" else 0.16) * decay
             frame = cv2.convertScaleAbs(frame, alpha=1.0, beta=int(255 * alpha))
 
     if caption:
@@ -175,6 +260,7 @@ def _encode_video_sync(
     num_segs = len(cuts) - 1
     beat_set = set(round(b, 1) for b in beat_times)
     prev_frame: np.ndarray | None = None
+    step_log = max(1, total_frames // 4)
 
     try:
         for i in range(total_frames):
@@ -201,6 +287,9 @@ def _encode_video_sync(
 
             if i + 1 < total_frames and ((i + 1) / fps) >= cuts[min(seg_idx + 1, num_segs)]:
                 prev_frame = frame_bgr
+
+            if (i + 1) % step_log == 0 or (i + 1) == total_frames:
+                print(f"[renderer] frame {i + 1}/{total_frames}", flush=True)
     finally:
         writer.release()
 
@@ -233,24 +322,41 @@ async def render_beat_edit(
     temp_silent = out_video_path.with_name("silent_tmp.mp4")
 
     if progress_cb:
-        await progress_cb(40, "Рендерю видео и переходы...")
+        await progress_cb(40, "Рендерю переходы (3D, круг, полосы, сплит)...")
 
-    await asyncio.to_thread(
-        _encode_video_sync,
-        bases,
-        cuts,
-        beat_times,
-        temp_silent,
-        width,
-        height,
-        fps,
-        mode,
-        caption_text,
-    )
+    ticker_stop = asyncio.Event()
+
+    async def _progress_ticker() -> None:
+        pct = 45
+        while not ticker_stop.is_set() and pct < 85:
+            await asyncio.sleep(3.0)
+            if ticker_stop.is_set():
+                break
+            if progress_cb:
+                await progress_cb(pct, "Рендерю кадры и переходы...")
+            pct += 10
+
+    ticker_task = asyncio.create_task(_progress_ticker())
+    try:
+        await asyncio.to_thread(
+            _encode_video_sync,
+            bases,
+            cuts,
+            beat_times,
+            temp_silent,
+            width,
+            height,
+            fps,
+            mode,
+            caption_text,
+        )
+    finally:
+        ticker_stop.set()
+        await ticker_task
 
     try:
         if progress_cb:
-            await progress_cb(85, "Сжимаю в H.264 и накладываю звук...")
+            await progress_cb(90, "Сжимаю в H.264 и накладываю звук...")
 
         code, _, err = await run_cmd([
             "ffmpeg", "-y",
