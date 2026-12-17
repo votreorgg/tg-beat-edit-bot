@@ -1,11 +1,14 @@
 import asyncio
 import math
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 from bot.audio_beat import run_cmd
+
+ProgressCallback = Callable[[int, str], Awaitable[None]]
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -44,14 +47,14 @@ def _cached_warp_maps(
     ny = (y_idx - cy) / max(cy, 1.0)
 
     if mode == "wave_h":
-        wave = np.sin(ny * math.pi * 6.0 + strength * 8.0) * (18.0 * strength)
+        wave = np.sin(ny * math.pi * 6.0 + strength * 8.0) * (14.0 * strength)
         map_x = np.clip(x_idx + wave, 0, width - 1).astype(np.float32)
-        map_y = np.clip(y_idx + np.cos(nx * math.pi * 4.0) * (8.0 * strength), 0, height - 1).astype(np.float32)
+        map_y = np.clip(y_idx + np.cos(nx * math.pi * 4.0) * (6.0 * strength), 0, height - 1).astype(np.float32)
         return map_x, map_y
 
     if mode == "scan_tear":
-        band = np.floor(y_idx / 14.0)
-        shift = np.sin(band * 1.7 + strength * 12.0) * (28.0 * strength)
+        band = np.floor(y_idx / 12.0)
+        shift = np.sin(band * 1.7 + strength * 12.0) * (22.0 * strength)
         map_x = np.clip(x_idx + shift, 0, width - 1).astype(np.float32)
         map_y = y_idx.astype(np.float32)
         return map_x, map_y
@@ -80,24 +83,24 @@ def prepare_base_canvas(img_path: Path, width: int, height: int, mode: str = "in
         bg_ratio = max(width / im.width, height / im.height)
         bg = im.resize(
             (max(1, int(im.width * bg_ratio)), max(1, int(im.height * bg_ratio))),
-            Image.Resampling.LANCZOS,
+            Image.Resampling.BILINEAR,
         )
         left_bg = (bg.width - width) // 2
         top_bg = (bg.height - height) // 2
         bg = bg.crop((left_bg, top_bg, left_bg + width, top_bg + height))
 
         bg_dark = 0.22 if mode == "insane_edit" else 0.62
-        bg_np = cv2.GaussianBlur(np.array(bg), (55, 55), 0)
+        bg_np = cv2.GaussianBlur(np.array(bg), (31, 31), 0)
         bg_np = np.clip(bg_np.astype(np.float32) * bg_dark, 0, 255).astype(np.uint8)
 
-        overscan = 1.28 if mode == "insane_edit" else 1.18
+        overscan = 1.26 if mode == "insane_edit" else 1.18
         fg_ratio = min((width * overscan) / im.width, (height * overscan) / im.height)
         new_w = max(1, int(im.width * fg_ratio))
         new_h = max(1, int(im.height * fg_ratio))
         fg = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
         fg_np = np.array(fg)
 
-        canvas = bg_np.copy()
+        canvas = bg_np
         x0 = (width - new_w) // 2
         y0 = (height - new_h) // 2
 
@@ -180,7 +183,7 @@ def apply_circle_mask_transition(
     mask = np.zeros((h, w), dtype=np.uint8)
     cv2.circle(mask, (w // 2, h // 2), int(max_r), 255, -1)
 
-    mask_blur = cv2.GaussianBlur(mask, (21, 21), 0).astype(np.float32) / 255.0
+    mask_blur = cv2.GaussianBlur(mask, (15, 15), 0).astype(np.float32) / 255.0
     mask_3c = mask_blur[:, :, None]
 
     out = img_rgb.astype(np.float32) * mask_3c + prev_rgb.astype(np.float32) * (1.0 - mask_3c)
@@ -202,7 +205,7 @@ def apply_segment_frame(
     progress = min(1.0, max(0.0, local_t / max(seg_dur, 1e-4)))
     pattern = effect_idx % 6
 
-    frame = base_rgb.copy()
+    frame = base_rgb
 
     if pattern == 0:
         punch = math.exp(-local_t * 15.0) * 0.16 if mode != "smooth_flow" else 0.0
@@ -212,7 +215,7 @@ def apply_segment_frame(
             yaw_deg=24.0 if effect_idx % 12 == 0 else -24.0,
             pitch_deg=6.0,
             zoom=1.06 + punch,
-            dx=-16.0 * progress,
+            dx=-14.0 * progress,
             dy=0.0,
         )
     elif pattern == 1 and prev_rgb is not None and mode != "smooth_flow":
@@ -240,14 +243,14 @@ def apply_segment_frame(
             yaw_deg=-18.0,
             pitch_deg=-14.0,
             zoom=1.14 - 0.08 * _ease_in_out_sine(progress),
-            dx=20.0 * (0.5 - progress),
-            dy=-18.0 * (0.5 - progress),
+            dx=16.0 * (0.5 - progress),
+            dy=-14.0 * (0.5 - progress),
         )
     else:
         punch = math.exp(-local_t * 14.0) * 0.14 if mode != "smooth_flow" else 0.0
         scale = 1.05 + punch + 0.07 * progress
-        tx = -22.0 * (1.0 - progress)
-        ty = 16.0 * (0.5 - progress)
+        tx = -18.0 * (1.0 - progress)
+        ty = 12.0 * (0.5 - progress)
         angle = 2.0 * math.sin(progress * math.pi)
         center = (w / 2.0, h / 2.0)
         mat = cv2.getRotationMatrix2D(center, angle, scale)
@@ -261,7 +264,7 @@ def apply_segment_frame(
         flash_power = 0.36 if mode == "insane_edit" else (0.25 if mode == "hard_cuts" or is_beat_hit else 0.12)
         flash_alpha = flash_power * decay
 
-        shake_amp = (13.0 if mode == "insane_edit" else 8.0) * decay
+        shake_amp = (10.0 if mode == "insane_edit" else 6.0) * decay
         sx = math.sin(local_t * 155.0) * shake_amp
         sy = math.cos(local_t * 175.0) * shake_amp
         s_mat = np.float32([[1, 0, sx], [0, 1, sy]])
@@ -274,15 +277,15 @@ def apply_segment_frame(
     if caption_text:
         pil_img = Image.fromarray(frame)
         draw = ImageDraw.Draw(pil_img)
-        font = _load_font(56)
+        font = _load_font(44)
         bbox = draw.textbbox((0, 0), caption_text, font=font)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
         x_text = (w - tw) // 2
         y_text = int(h * 0.78) - th // 2
 
-        for dx_o in (-3, 0, 3):
-            for dy_o in (-3, 0, 3):
+        for dx_o in (-2, 0, 2):
+            for dy_o in (-2, 0, 2):
                 if dx_o or dy_o:
                     draw.text((x_text + dx_o, y_text + dy_o), caption_text, font=font, fill=(0, 0, 0))
         draw.text((x_text, y_text), caption_text, font=font, fill=(255, 255, 255))
@@ -297,21 +300,30 @@ async def render_beat_edit(
     cuts: list[float],
     beat_times: list[float],
     out_video_path: Path,
-    width: int = 1080,
-    height: int = 1920,
+    width: int = 720,
+    height: int = 1280,
     fps: int = 30,
     mode: str = "insane_edit",
     caption_text: str | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> None:
-    """Рендерит видео-эдит и накладывает аудиодорожку из референсного видео."""
+    """Рендерит видео-эдит, периодически сообщает прогресс и накладывает звук."""
     if not image_paths:
         raise ValueError("Нет изображений для рендера эдита.")
 
-    prepared_bases = [prepare_base_canvas(p, width, height, mode=mode) for p in image_paths]
+    if progress_cb:
+        await progress_cb(10, "Подготавливаю кадры и фоны...")
+
+    prepared_bases = await asyncio.to_thread(
+        lambda: [prepare_base_canvas(p, width, height, mode=mode) for p in image_paths]
+    )
     total_duration = cuts[-1]
     total_frames = max(1, int(round(total_duration * fps)))
 
     temp_silent_mp4 = out_video_path.with_name("silent_edit.mp4")
+
+    if progress_cb:
+        await progress_cb(20, f"Рендерю эффекты ({total_frames} кадров)...")
 
     ff_proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-y",
@@ -322,8 +334,8 @@ async def render_beat_edit(
         "-r", str(fps),
         "-i", "-",
         "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "20",
+        "-preset", "ultrafast",
+        "-crf", "22",
         "-pix_fmt", "yuv420p",
         str(temp_silent_mp4),
         stdin=asyncio.subprocess.PIPE,
@@ -335,6 +347,7 @@ async def render_beat_edit(
     num_segs = len(cuts) - 1
     beat_set = set(round(b, 1) for b in beat_times)
     prev_frame: np.ndarray | None = None
+    last_reported_pct = 20
 
     try:
         for frame_i in range(total_frames):
@@ -350,24 +363,30 @@ async def render_beat_edit(
             img_canvas = prepared_bases[seg_idx % len(prepared_bases)]
             is_beat_hit = round(seg_start, 1) in beat_set
 
-            frame_rgb = apply_segment_frame(
-                base_rgb=img_canvas,
-                prev_rgb=prev_frame,
-                local_t=local_t,
-                seg_dur=seg_dur,
-                effect_idx=seg_idx,
-                mode=mode,
-                is_beat_hit=is_beat_hit,
-                caption_text=caption_text,
+            frame_rgb = await asyncio.to_thread(
+                apply_segment_frame,
+                img_canvas,
+                prev_frame,
+                local_t,
+                seg_dur,
+                seg_idx,
+                mode,
+                is_beat_hit,
+                caption_text,
             )
 
             if ff_proc.stdin is not None:
                 ff_proc.stdin.write(frame_rgb.tobytes())
-                if frame_i % 30 == 0:
+                if frame_i % 20 == 0:
                     await ff_proc.stdin.drain()
 
             if frame_i + 1 < total_frames and ((frame_i + 1) / fps) >= cuts[min(seg_idx + 1, num_segs)]:
                 prev_frame = frame_rgb.copy()
+
+            pct = 20 + int(((frame_i + 1) / total_frames) * 65)
+            if progress_cb and pct - last_reported_pct >= 15:
+                last_reported_pct = pct
+                await progress_cb(pct, f"Рендер кадров: {frame_i + 1}/{total_frames}")
 
         if ff_proc.stdin is not None:
             ff_proc.stdin.close()
@@ -377,6 +396,9 @@ async def render_beat_edit(
         if ff_proc.returncode != 0:
             raise RuntimeError(f"Ошибка кодирования видео ffmpeg: {ff_err.decode(errors='ignore')}")
 
+        if progress_cb:
+            await progress_cb(90, "Склеиваю видео со звуком...")
+
         mux_code, _, mux_err = await run_cmd([
             "ffmpeg", "-y",
             "-i", str(temp_silent_mp4),
@@ -385,13 +407,16 @@ async def render_beat_edit(
             "-map", "1:a:0",
             "-c:v", "copy",
             "-c:a", "aac",
-            "-b:a", "192k",
+            "-b:a", "160k",
             "-shortest",
             "-movflags", "+faststart",
             str(out_video_path),
         ])
         if mux_code != 0:
             raise RuntimeError(f"Ошибка склейки со звуком: {mux_err}")
+
+        if progress_cb:
+            await progress_cb(100, "Готово, отправляю видео...")
     finally:
         if temp_silent_mp4.exists():
             temp_silent_mp4.unlink(missing_ok=True)
