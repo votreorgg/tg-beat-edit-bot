@@ -9,9 +9,9 @@ class Settings(BaseSettings):
     work_dir: Path = Path("temp_work")
     target_width: int = 720
     target_height: int = 1280
-    fps: int = 30
-    max_duration_sec: float = 20.0
-    max_images_per_edit: int = 24
+    fps: int = 24
+    max_duration_sec: float = 18.0
+    max_images_per_edit: int = 20
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
